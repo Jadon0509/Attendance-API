@@ -1,19 +1,27 @@
-"""
-Live check (NOT part of the graded submission - keep it out of the repo if you like).
+"""Run against a fresh, disposable local database only.
 
-Seeds awkward data DIRECTLY into MongoDB (db name: MONGO_DB, default 'attendance_check' -- it is DROPPED!),
-then calls the running API and compares analytics against an independent pure-Python oracle.
-
-  1. MONGO_DB=attendance_check uvicorn app.main:app --port 8000      (in one terminal)
-  2. MONGO_DB=attendance_check python tools/live_check.py            (in another)
+Set MONGO_DB=attendance_check_01 for both the API and this script.
+Choose a new suffix for each run. Existing records are never deleted.
+Start the API first, then run python tools/live_check.py.
 """
+import re
 import os, sys, random, itertools, requests
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pymongo import MongoClient
 
 BASE = os.getenv("BASE", "http://localhost:8000")
-db = MongoClient(os.getenv("MONGO_URI", "mongodb://localhost:27017"), tz_aware=True)[os.getenv("MONGO_DB", "attendance_check")]
+def test_database():
+    name = os.getenv("MONGO_DB", "")
+    uri = os.getenv("MONGO_URI", "mongodb://localhost:27017")
+    if not re.fullmatch(r"attendance_check(?:_[0-9]+)?", name):
+        raise SystemExit("Set a dedicated MONGO_DB such as attendance_check_01")
+    if not re.fullmatch(r"mongodb://(?:localhost|127[.]0[.]0[.]1)(?::[0-9]+)?/?", uri):
+        raise SystemExit("Use a disposable loopback MongoDB instance")
+    if not re.fullmatch(r"http://(?:localhost|127[.]0[.]0[.]1)(?::[0-9]+)?", BASE):
+        raise SystemExit("Use a local API for fixture checks")
+    return MongoClient(uri, tz_aware=True, serverSelectionTimeoutMS=5000)[name]
+
 PRES = {"PRESENT", "WFH", "ON_DUTY"}
 U = timezone.utc
 
@@ -31,8 +39,9 @@ def log(code, d, status="PRESENT", late=0, ot=0, wh=8.0, half=False):
                 punch_out=base + timedelta(hours=wh) if pres and wh else None, work_hours=wh if pres else None,
                 late_minutes=late, overtime_minutes=ot, half_day=half, history=[])
 
-def seed():
-    db.employees.delete_many({}); db.attendance_logs.delete_many({})
+def seed(db):
+    if db.employees.find_one() is not None or db.attendance_logs.find_one() is not None:
+        raise SystemExit("Existing records found. Choose a fresh attendance_check_N database.")
     E = [emp("EMP0001", "Eng", "2026-01-05"), emp("EMP0002", "Eng", "2026-07-15"),   # mid-month joiner
          emp("EMP0003", "Eng", "2026-01-05"), emp("EMP0004", "Ops", "2026-01-05"),
          emp("EMP0005", "Ops", "2026-01-05"),                                         # no logs at all
@@ -130,8 +139,12 @@ def check(name, got, exp):
         bad += 1; print("FAIL", name); print("  got:", got); print("  exp:", exp)
 
 def main():
-    E, L = seed(); g = lambda p, **q: requests.get(BASE + p, params=q)
-    assert g("/health").status_code == 200
+    db = test_database()
+    def g(path, **params):
+        return requests.get(BASE + path, params=params, timeout=15, allow_redirects=False)
+    if g("/health").status_code != 200:
+        raise SystemExit("Start the local API first")
+    E, L = seed(db)
     for code in ("EMP0001", "EMP0002", "EMP0003", "EMP0004", "EMP0005", "EMP0006"):
         r = g(f"/analytics/employees/{code}/monthly", month="2026-07").json(); r.pop("emp_code"); r.pop("month")
         check(f"monthly {code}", r, o_monthly(E, L, code, "2026-07"))
