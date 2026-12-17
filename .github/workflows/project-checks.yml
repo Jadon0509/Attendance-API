@@ -1,0 +1,43 @@
+name: Project checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          cd attendance-api
+          python -m pip install -r requirements.txt
+          python - <<'PY'
+          import os
+          from unittest.mock import Mock
+          from tools.live_check import seed, test_database
+          from app.main import parse_hhmm, compute_work_hours, at_ist
+          from datetime import date
+          os.environ["MONGO_DB"] = "attendance_db"
+          try:
+              test_database()
+          except SystemExit:
+              pass
+          else:
+              raise AssertionError("Non-test database allowed")
+          db = Mock()
+          try:
+              seed(db)
+          except SystemExit:
+              pass
+          else:
+              raise AssertionError("Existing records accepted")
+          db.employees.insert_many.assert_not_called()
+          start = at_ist(date(2026,1,1),"22:00")
+          end = at_ist(date(2026,1,2),"06:30")
+          assert compute_work_hours(start,end) == 8.5
+          PY
